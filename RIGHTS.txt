@@ -1,0 +1,6 @@
+Research Autopsy website and example review
+Copyright © 2026 Areeba Azam. All rights reserved for Areeba-owned original material on this website.
+
+No code-reuse permission is granted by this notice. Except where applicable law or hosting terms permit it, written permission is required to reuse, modify, or redistribute the Areeba-owned original website code or material. Public visibility is not an open-source license.
+
+This notice does not alter any license or permission already applying to earlier repository code, dependencies, or other third-party material.
