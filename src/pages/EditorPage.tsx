@@ -226,7 +226,7 @@ export function EditorPage() {
               <div className="relative">
                 {showHighlighted && highlightedContent ? (
                   <div className="w-full max-w-[75ch] min-h-[500px] bg-[var(--bg-primary)] border border-[var(--border-color)] rounded-md p-5 text-base leading-relaxed overflow-y-auto whitespace-pre-wrap"
-                    dangerouslySetInnerHTML={{ __html: highlightedContent }} />
+                    >{highlightedContent}</div>
                 ) : (
                   <textarea value={content} onChange={e => handleChange(e.target.value)}
                     className="w-full max-w-[75ch] min-h-[500px] bg-[var(--bg-primary)] border border-[var(--border-color)] rounded-md p-5 text-base leading-relaxed text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none focus:ring-2 focus:ring-emerald-600/50 resize-y"
@@ -400,16 +400,12 @@ function SourceTracePanel({ result, onRun, sourceCount }: { result: SourceTraceR
   );
 }
 
-function highlightSentences(text: string, sentences: { index: number; text: string; score: number; pattern: string; highlight: 'none' | 'low' | 'medium' | 'high' }[]): string {
+function highlightSentences(text: string, sentences: { index: number; text: string; score: number; pattern: string; highlight: 'none' | 'low' | 'medium' | 'high' }[]) {
   const parts = text.split(/(?<=[.!?])\s+/);
   return parts.map((part, i) => {
     const s = sentences.find(s => s.index === i || part.trim().startsWith(s.text.slice(0, 20)));
-    if (!s || s.highlight === 'none') return escapeHtml(part);
-    const colors = { high: 'rgba(239, 68, 68, 0.25)', medium: 'rgba(245, 158, 11, 0.2)', low: 'rgba(234, 179, 8, 0.12)' };
-    return `<span style="background:${colors[s.highlight]};border-bottom:2px solid ${s.highlight === 'high' ? '#ef4444' : s.highlight === 'medium' ? '#f59e0b' : '#eab308'};border-radius:2px;" title="AI score:${s.score}% — ${s.pattern}">${escapeHtml(part)}</span>`;
-  }).join(' ');
-}
-
-function escapeHtml(text: string): string {
-  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    const colors = { high: 'rgba(239,68,68,.25)', medium: 'rgba(245,158,11,.2)', low: 'rgba(234,179,8,.12)' };
+    if (!s || s.highlight === 'none') return <span key={i}>{part}{i+1<parts.length?' ':''}</span>;
+    return <span key={i} style={{background:colors[s.highlight],borderBottom:'2px solid '+(s.highlight==='high'?'#ef4444':s.highlight==='medium'?'#f59e0b':'#eab308'),borderRadius:2}} title={`AI score:${s.score}% — ${s.pattern}`}>{part}{i+1<parts.length?' ':''}</span>;
+  });
 }

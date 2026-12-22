@@ -24,7 +24,9 @@ cd server && node index.js &
 cd .. && npm run dev
 ```
 
-Open http://localhost:5173. Upload a PDF (survey papers work best) and explore the modules.
+Open http://127.0.0.1:5173. The API binds to loopback only; do not expose this unauthenticated local tool through a public reverse proxy. Requests are restricted to local Hosts and same-origin browser access. Uploaded PDF/DOCX bytes are bounded and kept in memory during extraction, not stored by the API. Manuscript drafts still persist in this browser's local storage (not encrypted); use a private OS/browser profile and clear site data on shared devices. When a provider key is configured, relevant text may be sent to that provider; only configure a provider and submit manuscripts when authorized. The exported formatted LaTeX treats manuscript text as plain text; never compile untrusted manually authored LaTeX with shell escape enabled.
+
+ Upload a PDF (survey papers work best) and explore the modules.
 
 ## Tests
 

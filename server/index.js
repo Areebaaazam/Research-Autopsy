@@ -1,9 +1,7 @@
 const express = require('express');
-const cors = require('cors');
 const crypto = require('crypto');
 const multer = require('multer');
 const path = require('path');
-const fs = require('fs');
 const mammoth = require('mammoth');
 const rateLimit = require('express-rate-limit');
 require('dotenv').config();
@@ -11,25 +9,76 @@ require('dotenv').config();
 const app = express();
 const PORT = process.env.PORT || 3002;
 
-app.use(cors());
-app.use(express.json({ limit: '50mb' }));
-
-const upload = multer({
-  dest: path.join(__dirname, 'uploads'),
-  limits: { fileSize: 50 * 1024 * 1024 },
-  fileFilter: (req, file, cb) => {
-    const allowed = ['application/pdf', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'];
-    if (allowed.includes(file.mimetype) || file.originalname.endsWith('.docx')) cb(null, true);
-    else cb(new Error('Only PDF and DOCX files allowed'));
+const MAX_UPLOAD = 50 * 1024 * 1024;
+const MAX_TEXT = 2_000_000;
+const MAX_JSON = 10 * 1024 * 1024;
+let activeUploads = 0;
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+  res.set({
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer',
+    'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
+  });
+  // A local API is not a public service. Restrict the HTTP Host as well
+  // as the listener, to prevent hostile DNS origins from reaching it.
+  const host = req.headers.host || '';
+  if (!/^(?:localhost|127\.0\.0\.1)(?::[0-9]{1,5})?$/i.test(host)) {
+    return res.status(403).json({ error: 'Local API access only.' });
   }
+  const origin = req.headers.origin;
+  if (req.headers['sec-fetch-site'] === 'cross-site' || (origin && origin !== 'http://' + host && origin !== 'https://' + host)) {
+    return res.status(403).json({ error: 'Cross-origin API access denied.' });
+  }
+  const isWrite = !['GET','HEAD','OPTIONS'].includes(req.method);
+  if (isWrite) {
+    const ct = (req.headers['content-type'] || '').split(';')[0].toLowerCase();
+    const isUpload = req.path === '/api/upload-doc';
+    if (ct !== (isUpload ? 'multipart/form-data' : 'application/json')) {
+      return res.status(415).json({error: 'Unsupported request content type.'});
+    }
+    const len = req.headers['content-length'];
+    if (req.headers['transfer-encoding'] || !len || !/^[0-9]+$/.test(len)) {
+      return res.status(411).json({error: 'A bounded Content-Length is required.'});
+    }
+    if (Number(len) > (isUpload ? MAX_UPLOAD + 65536 : MAX_JSON)) {
+      return res.status(413).json({error: 'Request too large.'});
+    }
+  }
+  next();
 });
-
 const limiter = rateLimit({
   windowMs: 60 * 1000,
   max: 20,
   message: { error: 'Too many requests, please try again later.' }
 });
 app.use('/api/', limiter);
+app.use(express.json({ limit: MAX_JSON, inflate: false }));
+app.use('/api', (req,res,next) => {
+  if (req.method === 'POST' && req.path !== '/upload-doc') {
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) return res.status(400).json({error:'Expected a JSON object.'});
+    for (const key of ['text','idea','description','title','author','content']) {
+      if (key in req.body && (typeof req.body[key] !== 'string' || req.body[key].length > MAX_TEXT)) {
+        return res.status(400).json({error:'Invalid or oversized input.'});
+      }
+    }
+  }
+  next();
+});
+const upload = multer({
+  // The local API accepts at most two simultaneous 50 MiB files. Keep
+  // their bytes in bounded memory rather than leaving manuscript files.
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_UPLOAD, files: 1, fields: 0, parts: 2, headerPairs: 20 },
+  fileFilter: (req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    const allowed = ['application/pdf','application/vnd.openxmlformats-officedocument.wordprocessingml.document','application/octet-stream'];
+    if (['.pdf','.docx'].includes(ext) && allowed.includes(file.mimetype)) cb(null,true);
+    else cb(new Error('Only PDF and DOCX files allowed'));
+  }
+});
 
 const API_KEY = process.env.GROQ_API_KEY || process.env.GOOGLE_API_KEY || process.env.OPENAI_API_KEY;
 // Auto-detect provider from key format
@@ -211,7 +260,7 @@ async function callLLM(systemPrompt, userMessage, temperature = 0.3) {
         await new Promise(r => setTimeout(r, Math.min(waitMs, 60000)));
         return doCall(attempt + 1);
       }
-      console.error('LLM call failed:', msg);
+      console.error('LLM call failed:', buildLlmError(error).kind);
       return { ok: false, error: buildLlmError(error) };
     }
   };
@@ -845,76 +894,81 @@ function generateHeuristicAutopsy(text, analysis) {
 
 // ========== API ROUTES ==========
 
+// Reject encrypted, ZIP64, oversized or malformed DOCX archives before
+// allowing the document parser to expand compressed XML.
+function validateDocx(buffer) {
+  if (buffer.length < 22 || buffer.readUInt32LE(0) !== 0x04034b50) throw new Error('Invalid DOCX.');
+  let at = -1;
+  for (let i = buffer.length - 22; i >= Math.max(0,buffer.length - 65557); i--) {
+    if (buffer.readUInt32LE(i) === 0x06054b50 && i + 22 + buffer.readUInt16LE(i+20) === buffer.length) { at = i; break; }
+  }
+  if (at < 0 || buffer.readUInt16LE(at+4) || buffer.readUInt16LE(at+6)) throw new Error('Invalid DOCX.');
+  const entries = buffer.readUInt16LE(at+10), length = buffer.readUInt32LE(at+12), start = buffer.readUInt32LE(at+16);
+  if (!entries || entries>1024 || entries !== buffer.readUInt16LE(at+8) || start + length !== at) throw new Error('Unsupported DOCX archive.');
+  let pos=start,total=0, manifest=false, document=false;
+  const names = new Set();
+  for(let n=0;n<entries;n++) {
+    if(pos+46>at || buffer.readUInt32LE(pos)!==0x02014b50) throw new Error('Invalid DOCX archive.');
+    const flags=buffer.readUInt16LE(pos+8), compressed=buffer.readUInt32LE(pos+20), size=buffer.readUInt32LE(pos+24);
+    const nameLength=buffer.readUInt16LE(pos+28), extra=buffer.readUInt16LE(pos+30), comment=buffer.readUInt16LE(pos+32);
+    if (flags&1 || size>40*1024*1024 || (total+=size)>80*1024*1024 || size>Math.max(1,compressed)*1000 || pos+46+nameLength+extra+comment>at) throw new Error('DOCX archive exceeds size limits.');
+    const name=buffer.subarray(pos+46,pos+46+nameLength).toString('utf8');
+    if (names.has(name) || name.startsWith('/') || name.includes('\\') || name.split('/').includes('..')) throw new Error('Invalid DOCX entry.');
+    names.add(name);
+    manifest ||= name==='[Content_Types].xml'; document ||= name==='word/document.xml';
+    pos += 46+nameLength+extra+comment;
+  }
+  if (pos!==at || !manifest || !document) throw new Error('Invalid DOCX document.');
+}
+
 app.post('/api/upload-doc', function (req, res) {
-  upload.single('file')(req, res, function (err) {
-    if (err) {
-      const msg = err instanceof Error ? err.message : 'File upload rejected.';
-      try { if (req.file && req.file.path && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path); } catch (_) {}
-      return res.status(400).json({ error: msg });
-    }
-    if (!req.file) return res.status(400).json({ error: 'No file uploaded' });
-    const filePath = req.file.path;
-    const ext = path.extname(req.file.originalname).toLowerCase();
-    let cleaned = false;
-    const cleanup = () => { if (cleaned) return; cleaned = true; try { if (fs.existsSync(filePath)) fs.unlinkSync(filePath); } catch (_) {} };
-    const respond = (status, errorMsg) => { cleanup(); if (!res.headersSent) res.status(status).json({ error: errorMsg }); };
+  if (activeUploads >= 2) return res.status(429).json({error:'Wait for the active document extraction to finish.'});
+  activeUploads++;
+  let released = false;
+  const release = () => { if (!released) { released = true; activeUploads--; } };
+  upload.single('file')(req, res, async function (err) {
+    let parser;
     try {
+      if (err) return res.status(err.code==='LIMIT_FILE_SIZE' ? 413 : 400).json({error:'File upload rejected.'});
+      if (!req.file) return res.status(400).json({error:'No file uploaded.'});
+      const ext = path.extname(req.file.originalname).toLowerCase();
+      const buffer=req.file.buffer;
+      let text;
       if (ext === '.pdf') {
-        const pdfBuffer = fs.readFileSync(filePath);
-        const uint8 = new Uint8Array(pdfBuffer.buffer, pdfBuffer.byteOffset, pdfBuffer.byteLength);
+        if (!buffer.subarray(0,1024).includes(Buffer.from('%PDF-'))) return res.status(415).json({error:'Invalid PDF signature.'});
         const { PDFParse } = require('pdf-parse');
-        const parser = new PDFParse(uint8);
-        parser.load().then(async (doc) => {
-          let text = '';
-          try {
-            for (let i = 1; i <= doc.numPages; i++) {
-              const page = await doc.getPage(i);
-              const tc = await page.getTextContent();
-              text += tc.items.map(item => item.str).join(' ') + '\n';
-              page.cleanup();
-            }
-          } finally {
-            cleanup();
-            try { if (doc?.destroy) await doc.destroy(); } catch (_) {}
-          }
-          if (!text || text.replace(/\s/g, '').length < 30) {
-            return respond(400, 'PDF parsed but no extractable text found. This PDF may be scanned or contain only images (OCR required).');
-          }
-          if (res.headersSent) return;
-          res.json({ text: text.trim(), filename: req.file.originalname });
-        }).catch(parseErr => {
-          const msg = parseErr?.message || 'PDF parsing failed';
-          try { if (parser?.doc?.destroy) parser.doc.destroy(); } catch (_) {}
-          cleanup();
-          if (msg.includes('Password') || msg.includes('encrypt')) return respond(400, 'This PDF is password-protected or encrypted.');
-          if (msg.includes('Invalid PDF') || msg.includes('InvalidPDF') || msg.includes('structure')) return respond(400, 'Could not read this PDF. The file may be corrupted or incomplete.');
-          console.error('PDF parse error:', msg);
-          respond(500, 'Failed to process this PDF. Try pasting the text manually.');
-        });
+        parser = new PDFParse({ data: buffer });
+        const info=await parser.getInfo();
+        if (!Number.isInteger(info.total) || info.total<1 || info.total>300) return res.status(400).json({error:'PDF documents must contain 1–300 pages.'});
+        text=(await parser.getText()).text;
       } else if (ext === '.docx') {
-        const fileBuffer = fs.readFileSync(filePath);
-        mammoth.extractRawText({ buffer: fileBuffer }).then(result => {
-          const text = (result.value || '').trim();
-          cleanup();
-          if (!text || text.length < 30) return respond(400, 'DOCX parsed but no extractable text found.');
-          if (res.headersSent) return;
-          res.json({ text, filename: req.file.originalname });
-        }).catch(docxErr => { console.error('DOCX error:', docxErr?.message); respond(500, 'Failed to read DOCX file.'); });
-      } else {
-        respond(400, 'Unsupported file type. Use PDF or DOCX.');
-      }
-    } catch (outerErr) {
-      console.error('Upload error:', outerErr?.message);
-      respond(500, 'An error occurred while processing the file.');
+        validateDocx(buffer);
+        text=(await mammoth.extractRawText({buffer},{externalFileAccess:false})).value;
+      } else return res.status(415).json({error:'Unsupported document type.'});
+      text=(text || '').trim();
+      if (text.replace(/\s/g,'').length<30) return res.status(400).json({error:'Document contains no extractable text. Try pasting it manually.'});
+      if (text.length>MAX_TEXT) return res.status(413).json({error:'Extracted document text exceeds the limit.'});
+      return res.json({text,filename:path.basename(req.file.originalname)});
+    } catch (error) {
+      if (!res.headersSent) res.status(400).json({error:'Could not safely read this document. Try a smaller, valid PDF or DOCX.'});
+    } finally {
+      try { if (parser) await parser.destroy(); } catch {}
+      release();
     }
   });
+  // Aborts before Multer calls its callback must not hold a slot forever.
+  req.once('aborted',release);
 });
 
+function latexText(value) {
+  const chars = {'\\':'\\textbackslash{}','{':'\\{','}':'\\}','$':'\\$','&':'\\&','#':'\\#','_':'\\_','%':'\\%','~':'\\textasciitilde{}','^':'\\textasciicircum{}'};
+  return String(value).replace(/[\\{}$&#_%~^]/g,c=>chars[c]);
+}
 app.post('/api/create-pdf-blank', express.json(), async (req, res) => {
   try {
     const { title, author, content } = req.body;
     if (!content) return res.status(400).json({ error: 'Content required' });
-    const latex = `\\documentclass[11pt]{article}\n\\usepackage{geometry}\n\\geometry{margin=1in}\n\\usepackage{setspace}\n\\doublespacing\n\\usepackage{times}\n\\title{${title || 'Untitled'}}\n\\author{${author || 'Author'}}\n\\begin{document}\n\\maketitle\n\\begin{abstract}\n${content.split('\\n').slice(0, 3).join(' ').slice(0, 300)}\n\\end{abstract}\n\\section{Introduction}\n${content.slice(0, 2000)}\n\\end{document}`;
+    const latex = `\\documentclass[11pt]{article}\n\\usepackage{geometry}\n\\geometry{margin=1in}\n\\usepackage{setspace}\n\\doublespacing\n\\usepackage{times}\n\\title{${latexText(title || 'Untitled')}}\n\\author{${latexText(author || 'Author')}}\n\\begin{document}\n\\maketitle\n\\begin{abstract}\n${latexText(content.split('\n').slice(0, 3).join(' ').slice(0, 300))}\n\\end{abstract}\n\\section{Introduction}\n${latexText(content.slice(0, 2000))}\n\\end{document}`;
     res.json({ latex, message: 'LaTeX template generated.' });
   } catch (error) {
     res.status(500).json({ error: 'Failed to generate template.' });
@@ -979,7 +1033,7 @@ Return valid JSON with these exact fields:
     res.json(result);
 
   } catch (error) {
-    console.error('Error analyzing paper:', error.message);
+    console.error('Error analyzing paper.');
     const heuristic = generateHeuristicAnalysis(req.body.text || '');
     res.json(withProvenance(heuristic, 'heuristic', req.body.text || ''));
   }
@@ -1049,8 +1103,8 @@ Return JSON: { "gaps": [{ "id": "string", "sourceId": "string|null", "title": "s
     }
     res.json({ gaps: generateHeuristicGaps(text, analysis), mode: 'heuristic', provider: null });
   } catch (error) {
-    console.error('Error finding gaps:', error.message);
-    res.status(500).json({ error: error.message || 'Internal server error', mode: 'ai_error' });
+    console.error('Error finding gaps.');
+    res.status(500).json({ error: 'Internal server error', mode: 'ai_error' });
   }
 });
 
@@ -1128,8 +1182,13 @@ app.get('/api/status', (req, res) => {
   res.json({ mode: USE_AI ? 'ai' : 'heuristic', apiConfigured: USE_AI, provider: AI_PROVIDER });
 });
 
+app.use((error,req,res,next) => {
+  if (res.headersSent) return next(error);
+  res.status(error.status===413 ? 413 : 400).json({error:'Invalid or oversized request body.'});
+});
+
 if (require.main === module) {
-  app.listen(PORT, () => {
+  app.listen(PORT, '127.0.0.1', () => {
     console.log(`Research Autopsy server running on port ${PORT}`);
     if (USE_AI) console.log('Mode: AI-powered analysis (provider: ' + AI_PROVIDER + ')');
     else console.log('Mode: Heuristic extraction (set GOOGLE_API_KEY or OPENAI_API_KEY with Azure endpoint for AI mode)');

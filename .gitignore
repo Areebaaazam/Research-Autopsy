@@ -19,3 +19,10 @@ Thumbs.db
 
 # Build output
 dist/
+# Local secrets and private manuscript imports
+.env.*
+!.env.example
+*.pem
+*.p12
+*.key
+**/*.docx
