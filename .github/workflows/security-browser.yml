@@ -1,0 +1,49 @@
+name: Security browser acceptance
+on: [push]
+permissions:
+  contents: read
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci && npm --prefix server ci
+      - run: npm run build && node server/security-check.cjs
+      - run: npm install --no-save --package-lock=false playwright && npx playwright install --with-deps chromium
+      - name: Verify actual browser upload through local Vite proxy
+        run: |
+          node server/index.js >/tmp/autopsy-back.log 2>&1 &
+          npm run dev -- --port 5173 --strictPort >/tmp/autopsy-front.log 2>&1 &
+          node --input-type=module <<'JS'
+          import { chromium } from 'playwright';
+          import assert from 'node:assert/strict';
+          let healthy=false;
+          for(let i=0;i<60;i++){
+            try { const r=await fetch('http://127.0.0.1:5173/api/status'); if(r.ok){assert.equal((await r.json()).mode,'heuristic'); healthy=true;break;} } catch {}
+            await new Promise(r=>setTimeout(r,500));
+          }
+          assert(healthy,'local proxy unavailable');
+          const browser=await chromium.launch();
+          const p=await browser.newPage({acceptDownloads:true});
+          const errors=[];
+          p.on('pageerror',e=>errors.push(e.message));
+          await p.goto('http://127.0.0.1:5173/papers');
+          await p.getByRole('heading',{name:'Paper Analyzer'}).waitFor();
+          const stream='BT /F1 12 Tf 72 700 Td (A synthetic PDF paragraph for extraction testing.) Tj ET';
+          const objects=['<< /Type /Catalog /Pages 2 0 R >>','<< /Type /Pages /Kids [3 0 R] /Count 1 >>','<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>','<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>','<< /Length '+Buffer.byteLength(stream)+' >>\nstream\n'+stream+'\nendstream'];
+          let pdf='%PDF-1.4\n', offsets=['0000000000 65535 f \n'];for(let i=0;i<objects.length;i++){offsets.push(String(Buffer.byteLength(pdf)).padStart(10,'0')+' 00000 n \n');pdf+=(i+1)+' 0 obj\n'+objects[i]+'\nendobj\n';}
+          const xref=Buffer.byteLength(pdf);pdf+='xref\n0 '+offsets.length+'\n'+offsets.join('')+'trailer\n<< /Size '+offsets.length+' /Root 1 0 R >>\nstartxref\n'+xref+'\n%%EOF\n';
+          await p.locator('input[type=file]').setInputFiles({name:'safe.pdf',mimeType:'application/pdf',buffer:Buffer.from(pdf)});
+          const upload=p.waitForResponse(r=>r.url().endsWith('/api/upload-doc'));
+          await p.getByRole('button',{name:'Upload & Extract Text'}).click();
+          const response=await upload; assert.equal(response.status(),200,await response.text());
+          assert.match(await p.getByPlaceholder('Paste the full text of a research paper here...').inputValue(),/synthetic PDF paragraph/);
+          await p.getByText('Text extracted and analysis started.').waitFor();
+          assert.deepEqual(errors,[]);
+          console.log('PASS browser: local Vite proxy, actual PDF upload, extracted text rendered and analysis initiated, no page errors');
+          await browser.close();
+          JS
