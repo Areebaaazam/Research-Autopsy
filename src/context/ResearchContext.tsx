@@ -276,6 +276,8 @@ export function ResearchProvider({ children }: { children: ReactNode }) {
 
   const uploadPaper = useCallback(async (text: string) => {
     if (text.length < 50) { dispatch({ type: 'SET_ERROR', error: 'Paper text must be at least 50 characters.' }); return; }
+    // A new paper is the expected request identity, not a stale prior draft.
+    paperRef.current = text;
     const guard = makeGuard();
     dispatch({ type: 'SET_PAPER_TEXT', text });
     dispatch({ type: 'SET_LOADING', isLoading: true, loadingText: 'Analyzing paper...' });
@@ -285,9 +287,11 @@ export function ResearchProvider({ children }: { children: ReactNode }) {
       guard();
       dispatch({ type: 'SET_PAPER_ANALYSIS', analysis: result as PaperAnalysis });
     } catch (err: any) {
-      guard();
+      try { guard(); } catch { return; }
       dispatch({ type: 'SET_ERROR', error: err.message });
-    } finally { dispatch({ type: 'SET_LOADING', isLoading: false }); }
+    } finally {
+      try { guard(); dispatch({ type: 'SET_LOADING', isLoading: false }); } catch { /* superseded request */ }
+    }
   }, [makeGuard]);
 
   const extractClaimEvidence = useCallback(async () => {
