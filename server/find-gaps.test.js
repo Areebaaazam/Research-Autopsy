@@ -10,8 +10,6 @@ beforeAll(() => {
 
 process.env.GROQ_API_KEY = 'gsk_test_key_mocked_tests_only';
 
-import fs from 'fs';
-import path from 'path';
 
 const sampleText = 'This paper presents a study on multimodal generation. Research Gap 1: self-correction and dynamic guidance during inference are missing from current approaches.';
 
@@ -216,36 +214,38 @@ describe('buildLlmError() — error classification', () => {
 });
 
 // ─────────────────────────────────────────────
-// extractGapRelevantSections — regression using survey text
+// extractGapRelevantSections — synthetic PDF-layout survey regression
 // ─────────────────────────────────────────────
-describe('extractGapRelevantSections — survey regressions', () => {
-  let surveyText;
+// No real manuscript, private uploads directory or external provider is needed.
+// The passages are intentionally fictional and include OCR-like letter spacing.
+describe('extractGapRelevantSections — synthetic survey regressions', () => {
+  const surveyText = [
+    'IV. RELATED WORK\n' + 'This review describes fictional studies of garden moisture sensing. '.repeat(150),
+    'V. D I S C U S S I O N',
+    'R esearch Gap 1: Bench tests do not compare calibration of low-cost moisture sensors against a common reference. In a fictional deployment, poorly calibrated sensors disagree even with identical soil conditions.',
+    'Resear ch Gap 2: Evaluation sets omit changes in garden soil composition. A fictional pilot compares only sandy soil and never checks how performance changes in clay or compost.',
+    'Research Gap 3: Prior evaluations lack repeated measurements after temperature changes. A fictional study reports a single measurement rather than testing consistency through a daily cycle.',
+    'VI. Key Challenges: Maintaining sensor calibration, collecting comparable readings and documenting thermal drift remain essential to evaluating devices under realistic conditions.',
+    'VII. Future Directions: Use independently verified synthetic readings and controlled test conditions.',
+  ].join('\n\n');
 
-  beforeAll(() => {
-    surveyText = fs.readFileSync(path.resolve(__dirname, 'uploads', 'survey-extracted.txt'), 'utf8');
-  });
-
-  it('Section V contains all three research gap passages', () => {
-    const vSection = surveyText.match(/V\.\s+D\s*I\s*S\s*C\s*U\s*S\s*S\s*I\s*O\s*N[\s\S]*?(?=VI\.)/i);
-    expect(vSection).not.toBeNull();
-    const collapsed = vSection[0].replace(/\s+/g, ' ').trim();
-    expect(collapsed).toMatch(/R\s*e\s*s\s*e\s*a\s*r\s*c\s*h\s+Gap\s+1[\s\S]{0,50}distinct lack[\s\S]*?single[\s\S]*?stage/i);
-    expect(collapsed).toMatch(/R\s*e\s*s\s*e\s*a\s*r\s*c\s*h\s+Gap\s+2[\s\S]*?text[\s\S]*?visual embedding adapters lack/i);
-    expect(collapsed).toMatch(/R\s*e\s*s\s*e\s*a\s*r\s*c\s*h\s+Gap\s+3[\s\S]*?community lacks[\s\S]*?multi[\s\S]*?turn conversational/i);
-  });
-
-  it('extractGapRelevantSections output contains all three gap labels and fits 8000 limit', () => {
+  it('extracts all three gap passages and challenge section within the prompt limit', () => {
     const result = extractGapRelevantSections(surveyText);
     expect(result.length).toBeGreaterThan(500);
     expect(result.length).toBeLessThanOrEqual(8000);
-    expect(result).toMatch(/R\s*e\s*s\s*e\s*a\s*r\s*c\s*h\s+Gap\s+[123]/i);
-    expect(result).toMatch(/Key Challenges/);
+    expect(result).toContain('calibration of low-cost moisture sensors');
+    expect(result).toContain('changes in garden soil composition');
+    expect(result).toContain('repeated measurements after temperature changes');
+    expect(result).toContain('=== Key Challenges ===');
+    expect(result).not.toContain('This review describes fictional studies of garden moisture sensing.');
   });
 
-  it('extractNumberedGaps returns all three from survey text', () => {
+  it('preserves stable source IDs and passage provenance for all numbered gaps', () => {
     const gaps = extractNumberedGaps(surveyText);
-    expect(gaps).toHaveLength(3);
     expect(gaps.map(g => g.sourceId)).toEqual(['gap_1', 'gap_2', 'gap_3']);
+    expect(gaps[0].passage).toContain('calibration of low-cost moisture sensors');
+    expect(gaps[1].passage).toContain('changes in garden soil composition');
+    expect(gaps[2].passage).toContain('repeated measurements after temperature changes');
     gaps.forEach(g => {
       expect(g.passage.length).toBeGreaterThan(50);
       expect(g.passage.length).toBeLessThanOrEqual(1200);

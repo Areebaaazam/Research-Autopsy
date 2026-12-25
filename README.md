@@ -10,8 +10,8 @@ Early development. Core extraction and gap analysis work. Expect rough edges and
 
 ```sh
 # Install dependencies
-cd server && npm install
-cd .. && npm install
+cd server && npm ci --ignore-scripts
+cd .. && npm ci --ignore-scripts
 
 # Set API key (Groq, Google, or OpenAI)
 #   gsk_...   → Groq (default)
@@ -31,10 +31,12 @@ Open http://127.0.0.1:5173. The API binds to loopback only; do not expose this u
 ## Tests
 
 ```sh
-npx vitest run
+npm test
+npm run build
+node server/security-check.cjs
 ```
 
-78 tests across 4 suites: quotation validation, text polish, numerical audit, and gap extraction + error handling.
+The test suite checks quotation validation, text polish, numerical audit, and gap extraction/error handling. The local API checks use synthetic PDF/DOCX documents and require no provider keys or private manuscripts. The GitHub security workflow installs both lockfiles without scripts, checks dependency advisories, and runs the same regression checks and production build.
 
 ## Tech
 
